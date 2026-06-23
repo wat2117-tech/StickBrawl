@@ -1,0 +1,1192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Stick Brawl — 2P Local Fighter</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #11131a; color: #e7e9ee;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  #wrap {
+    display: flex; flex-direction: column; align-items: center;
+    justify-content: center; height: 100%; gap: 10px;
+  }
+  canvas {
+    background: linear-gradient(#1c2230, #2a3142 70%, #3a4256);
+    border: 3px solid #4a5468; border-radius: 8px;
+    box-shadow: 0 10px 40px rgba(0,0,0,.6);
+  }
+  #ui { display: flex; gap: 12px; align-items: center; }
+  button {
+    background: #2f3a52; color: #e7e9ee; border: 1px solid #56627e;
+    padding: 8px 16px; border-radius: 6px; cursor: pointer; font-size: 14px;
+  }
+  button:hover { background: #3c4a68; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  #coins { font-weight: bold; color: #ffd34d; }
+  /* Shop overlay */
+  #shop {
+    position: fixed; inset: 0; background: rgba(8,10,16,.93);
+    display: none; flex-direction: column; align-items: center;
+    justify-content: flex-start; padding: 24px; box-sizing: border-box;
+    overflow-y: auto; z-index: 10;
+  }
+  #shop h1 { margin: 6px 0 2px; }
+  #shop .sub { color: #9aa3b6; margin-bottom: 18px; font-size: 14px; }
+  #grid {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px;
+    max-width: 900px; width: 100%;
+  }
+  .card {
+    background: #1b2030; border-radius: 8px;
+    padding: 10px; text-align: center; border: 1px solid #39425a;
+  }
+  .portrait {
+    width: 100%; height: 110px; background: #0f1320; border-radius: 6px;
+    display: flex; align-items: center; justify-content: center;
+    position: relative; overflow: hidden;
+  }
+  .lockicon { font-size: 40px; filter: grayscale(1); opacity: .8; }
+  .pname { font-size: 13px; margin: 8px 0 6px; color: #c2c9da; }
+  .card button { width: 100%; font-size: 12px; padding: 6px; }
+  .unlocked-tag { color: #62e08a; font-weight: bold; font-size: 13px; padding: 6px; }
+  .hint { color: #6f7890; font-size: 12px; margin-top: 18px; max-width: 640px; text-align:center; }
+  #controls { color: #8d96ab; font-size: 12px; text-align: center; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="ui">
+    <button id="shopBtn">🛒 Shop</button>
+    <span>Coins: <span id="coins">1000</span></span>
+    <button id="restartBtn">↻ Restart Match</button>
+  </div>
+  <canvas id="game" width="900" height="500"></canvas>
+  <div id="controls">
+    <b>P1 (Red):</b> Move A/D · Jump W/Space · Punch F · Kick G · Block S · Special R (Dash Punch) · <b>Ultimate Q (Blade Storm)</b> &nbsp; | &nbsp;
+    <b>P2 (Blue):</b> Move ←/→ · Jump ↑/Enter · Punch J · Kick K · Block ↓ · Special L (Fireball) · <b>Ultimate U (Meteor)</b>
+  </div>
+</div>
+
+<!-- Fake Shop -->
+<div id="shop">
+  <h1>🛒 Character Shop</h1>
+  <div class="sub">Expand your roster! (totally real, definitely works)</div>
+  <div id="grid"></div>
+  <p class="hint">Note: purchased characters are added to your collection. The fighter select roster
+  currently features our two signature stick fighters.</p>
+  <button id="closeShop" style="margin-top:18px;">← Back to Fight</button>
+</div>
+
+<script>
+(() => {
+"use strict";
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+const GROUND = H - 60;
+const GRAV = 0.7;
+
+// ---------- Input ----------
+const keys = {};
+window.addEventListener("keydown", e => {
+  keys[e.code] = true;
+  // prevent page scroll on space/arrows
+  if (["Space","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].includes(e.code)) e.preventDefault();
+});
+window.addEventListener("keyup", e => { keys[e.code] = false; });
+
+// ---------- Fighter ----------
+function makeFighter(opts) {
+  return {
+    name: opts.name,
+    color: opts.color,
+    x: opts.x, y: GROUND,
+    vx: 0, vy: 0,
+    w: 40, h: 90,
+    facing: opts.facing,          // 1 = right, -1 = left
+    onGround: true,
+    hp: 100, maxHp: 100,
+    // attack state
+    attack: null,                 // {type, timer, hasHit}
+    specialCd: 0,                 // ms remaining
+    flash: 0,                     // hurt flash frames
+    // animation state
+    walkPhase: 0,                 // advances while walking, drives leg/arm swing
+    moving: false,                // moved this frame (on ground)
+    castTimer: 0,                 // fireball cast pose countdown (frames)
+    blocking: false,              // holding guard this frame
+    blockFlash: 0,                // shield flare after absorbing a hit
+    stun: 0,                      // frames locked out of all actions (hitstun)
+    trail: [],                    // recent weapon-tip positions for the afterimage
+    energy: 0,                    // ultimate meter, 0..100
+    ultFlash: 0,                  // screen-flash frames when an ultimate fires
+    dead: false,                  // KO'd — plays the collapse animation
+    deathTimer: 0,                // frames since death (drives the fall)
+    deathDir: 1,                  // direction the body topples
+    // P2 fireball owner handled globally
+    type: opts.type,
+  };
+}
+const MAX_ENERGY = 100;
+
+const p1 = makeFighter({ name: "P1", color: "#e8513a", x: 250, facing: 1, type: "dash" });
+const p2 = makeFighter({ name: "P2", color: "#4a86ff", x: 650, facing: -1, type: "fireball" });
+
+let projectiles = [];
+let sparks = [];                  // hit-impact spark particles
+let gameOver = false;
+let winner = null;
+const SPECIAL_CD = 2000; // ms
+
+// burst of sparks at a contact point
+function spawnSparks(x, y, tint, n) {
+  n = n || 14;
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 1.5 + Math.random() * 4.5;
+    sparks.push({
+      x, y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp - 1.5,
+      r: 1 + Math.random() * 2.5,
+      life: 0,
+      maxLife: 14 + Math.random() * 16,
+      tint,
+    });
+  }
+}
+function updateSparks() {
+  for (const s of sparks) {
+    s.x += s.vx; s.y += s.vy; s.vy += 0.35; s.vx *= 0.92; s.life++;
+  }
+  sparks = sparks.filter(s => s.life < s.maxLife);
+}
+function drawSparks() {
+  for (const s of sparks) {
+    const k = 1 - s.life / s.maxLife;
+    ctx.globalAlpha = k;
+    ctx.fillStyle = k > 0.5 ? "#fff6d0" : s.tint;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r * (0.4 + k), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ---------- Controls map ----------
+const C1 = { left:"KeyA", right:"KeyD", jump:["KeyW","Space"], punch:"KeyF", kick:"KeyG", special:"KeyR", block:"KeyS", ult:"KeyQ" };
+const C2 = { left:"ArrowLeft", right:"ArrowRight", jump:["ArrowUp","Enter"], punch:"KeyJ", kick:"KeyK", special:"KeyL", block:"ArrowDown", ult:"KeyU" };
+
+// attack definitions — `stun` = frames the victim is locked out (scaled to commitment)
+const ATK = {
+  punch: { reach: 52, dmg: 5,  dur: 16, active: [4,11], knock: 4,  stun: 16 },  // light: little advantage
+  kick:  { reach: 64, dmg: 7,  dur: 22, active: [6,15], knock: 6,  stun: 26 },  // medium: can stagger
+  dash:  { reach: 60, dmg: 15, dur: 26, active: [4,18], knock: 12, stun: 42 },  // heavy special: guarantees a follow-up
+  ultslash: { reach: 92, dmg: 35, dur: 36, active: [6,28], knock: 20, stun: 55 }, // P1 ultimate "Blade Storm"
+};
+const FIREBALL_STUN = 28;   // ranged poke — solid but not a full combo starter
+const BLOCK_STUN = 8;       // blocking a hit costs only a sliver of recovery — defense pays off
+
+// extension factor 0..1: ramps up during windup, holds near active frames, retracts
+function attackExt(t, a) {
+  const peak = (a.active[0] + a.active[1]) / 2;
+  if (t <= peak) return Math.min(1, t / Math.max(1, peak));
+  return Math.max(0, 1 - (t - peak) / Math.max(1, a.dur - peak));
+}
+
+// draw a two-segment limb (joint -> mid -> end) with a bend at the middle joint
+function drawLimb(x0, y0, x1, y1, bendX, bendY) {
+  bendX = bendX || 0; bendY = bendY || 0;
+  const mx = (x0 + x1) / 2 + bendX;
+  const my = (y0 + y1) / 2 + bendY;
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(mx, my);
+  ctx.lineTo(x1, y1);
+  ctx.stroke();
+}
+
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => (t < 0 ? 0 : t > 1 ? 1 : t * t * (3 - 2 * t));
+
+// small filled 5-point star (for the "dazed" stun indicator)
+function drawStar(x, y, r, rot, color) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 - Math.PI / 2;
+    ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    const b = a + Math.PI / 5;
+    ctx.lineTo(Math.cos(b) * r * 0.45, Math.sin(b) * r * 0.45);
+  }
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.restore();
+}
+
+// record / fade the swept ribbon of recent weapon positions
+function updateTrail(f, ax, ay, bx, by, active) {
+  if (active) {
+    f.trail.unshift({ ax, ay, bx, by });
+    if (f.trail.length > 9) f.trail.pop();
+  } else if (f.trail.length) {
+    f.trail.pop();                     // fade out a frame at a time
+  }
+}
+// draw the afterimage ribbon (a fading swoosh between hand pivot and weapon tip)
+function drawTrail(f, tint) {
+  const n = f.trail.length;
+  for (let i = 0; i < n - 1; i++) {
+    const s = f.trail[i], s2 = f.trail[i + 1];
+    const a = (1 - i / n) * 0.5;
+    ctx.fillStyle = tint + a.toFixed(3) + ")";
+    ctx.beginPath();
+    ctx.moveTo(s.ax, s.ay);
+    ctx.lineTo(s.bx, s.by);
+    ctx.lineTo(s2.bx, s2.by);
+    ctx.lineTo(s2.ax, s2.ay);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+// draw the fighter's signature weapon in the front hand, posed for the current attack
+function drawWeapon(f, hand, shX, shY, fc) {
+  ctx.save();
+  ctx.lineCap = "round";
+  const atk = f.attack ? f.attack.type : null;
+  const prog = atk ? f.attack.timer / ATK[atk].dur : 0;
+
+  if (f === p1) {
+    // ---- SWORD: big overhead chop on punch, deep forward thrust on dash
+    let ang, len = 38, swinging = false;
+    if (atk === "ultslash")   { ang = lerp(-2.2, 1.8, smooth(prog)); len = 74; swinging = true; }    // huge Blade Storm arc
+    else if (atk === "punch") { ang = lerp(-1.85, 1.45, smooth(prog)); len = 46; swinging = true; }  // wide arc
+    else if (atk === "dash")  { ang = -0.08; len = 56; swinging = true; }                            // long lunge
+    else if (atk === "kick")  ang = -1.05;                            // held high
+    else                      ang = -0.98;                            // resting guard
+    const dx = Math.cos(ang) * fc, dy = Math.sin(ang);
+    const tipX = hand.x + dx*len, tipY = hand.y + dy*len;
+    const gx = hand.x - dx*7, gy = hand.y - dy*7;
+    const px = -dy, py = dx;                                          // blade-perpendicular
+
+    const ultS = atk === "ultslash";
+    // afterimage ribbon (behind the blade) — molten gold during the ultimate
+    updateTrail(f, hand.x, hand.y, tipX, tipY, swinging);
+    drawTrail(f, ultS ? "rgba(255,180,40," : "rgba(215,232,255,");
+
+    // grip
+    ctx.strokeStyle = "#5a3b1a"; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(hand.x, hand.y); ctx.lineTo(gx, gy); ctx.stroke();
+    // crossguard
+    ctx.strokeStyle = "#caa64a"; ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(hand.x - px*8, hand.y - py*8);
+    ctx.lineTo(hand.x + px*8, hand.y + py*8);
+    ctx.stroke();
+    // bright edge-glow while the blade is moving fast
+    if (swinging && prog > 0.1 && prog < 0.9) {
+      ctx.strokeStyle = ultS ? "rgba(255,210,90,0.7)" : "rgba(230,242,255,0.5)";
+      ctx.lineWidth = ultS ? 16 : 11;
+      ctx.beginPath(); ctx.moveTo(hand.x, hand.y); ctx.lineTo(tipX, tipY); ctx.stroke();
+    }
+    // blade
+    const blade = ctx.createLinearGradient(hand.x, hand.y, tipX, tipY);
+    if (ultS) { blade.addColorStop(0, "#ffd24a"); blade.addColorStop(1, "#fff3c0"); }
+    else      { blade.addColorStop(0, "#9aa3b2"); blade.addColorStop(1, "#eef2f8"); }
+    ctx.strokeStyle = blade; ctx.lineWidth = ultS ? 6 : 5;
+    ctx.beginPath(); ctx.moveTo(hand.x, hand.y); ctx.lineTo(tipX, tipY); ctx.stroke();
+  } else {
+    // ---- STAFF: snappy forward jab on punch, orb flares + trails on cast
+    let ang, swinging = false;
+    if (atk === "punch")     { ang = lerp(-1.7, 0.35, Math.sin(prog * Math.PI)); swinging = true; } // big jab out & back
+    else if (atk === "kick") ang = -1.4;
+    else                     ang = -1.3;                                          // upright, tilt fwd
+    const casting = f.castTimer > 0;
+    const dx = Math.cos(ang) * fc, dy = Math.sin(ang);
+    const topX = hand.x + dx*32, topY = hand.y + dy*32;
+    const botX = hand.x - dx*20, botY = hand.y - dy*20;
+
+    // afterimage ribbon from the glowing orb end
+    updateTrail(f, hand.x, hand.y, topX, topY, swinging || casting);
+    drawTrail(f, casting ? "rgba(255,210,90," : "rgba(120,220,255,");
+
+    // pole
+    ctx.strokeStyle = "#6b4a2a"; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(botX, botY); ctx.lineTo(topX, topY); ctx.stroke();
+    // glowing orb — brighter (and golden) while charging the fireball
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now()/120);
+    const glowR = (casting ? 16 : 9) + pulse * 2;
+    const orb = ctx.createRadialGradient(topX, topY, 1, topX, topY, glowR);
+    orb.addColorStop(0, "#eaf7ff");
+    orb.addColorStop(0.4, casting ? "#ffd24a" : "#5bc8ff");
+    orb.addColorStop(1, "rgba(70,150,255,0)");
+    ctx.fillStyle = orb;
+    ctx.beginPath(); ctx.arc(topX, topY, glowR, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = casting ? "#fff4c0" : "#cfeeff";
+    ctx.beginPath(); ctx.arc(topX, topY, 3.5, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function startAttack(f, type) {
+  if (f.attack || gameOver) return;
+  if (type === "dash") {
+    if (f.specialCd > 0) return;
+    f.specialCd = SPECIAL_CD;
+    f.vx = f.facing * 9;        // lunge forward ~50px over its duration
+  }
+  f.attack = { type, timer: 0, hasHit: false };
+}
+
+function shootFireball(f) {
+  if (f.specialCd > 0 || gameOver) return;
+  f.specialCd = SPECIAL_CD;
+  f.castTimer = 18;             // trigger cast/thrust pose
+  projectiles.push({
+    owner: f,
+    x: f.x + f.facing * 30,
+    y: f.y - 55,
+    vx: f.facing * 8,
+    r: 12,
+    dmg: 10,
+    life: 200,
+  });
+}
+
+// ---------- Update ----------
+let last = performance.now();
+
+function handleMove(f, c) {
+  if (gameOver) return;
+  // Stunned: no input at all. Keep the previous blocking flag so blockstun stays in guard.
+  if (f.stun > 0) { f.moving = false; return; }
+  // Block: hold guard on the ground (no moving, jumping, or attacking while held)
+  f.blocking = false;
+  if (keys[c.block] && f.onGround && !f.attack) {
+    f.blocking = true;
+    f.moving = false;
+    f.vx *= 0.5;
+    return;
+  }
+  const lunging = f.attack && (f.attack.type === "dash" || f.attack.type === "ultslash");
+  let mv = 0;
+  if (keys[c.left]) mv -= 1;
+  if (keys[c.right]) mv += 1;
+  // facing follows movement intent when moving
+  f.moving = false;
+  if (mv !== 0 && !lunging) {
+    f.facing = mv;
+    f.vx = mv * 4.2;
+    f.moving = true;
+  } else if (!lunging) {
+    f.vx *= 0.6;
+  }
+  const jumpHeld = c.jump.some(k => keys[k]);
+  if (jumpHeld && f.onGround) {
+    f.vy = -13;
+    f.onGround = false;
+  }
+  if (keys[c.ult]) triggerUlt(f);
+  if (keys[c.punch]) startAttack(f, "punch");
+  if (keys[c.kick]) startAttack(f, "kick");
+  if (keys[c.special]) {
+    if (f.type === "dash") startAttack(f, "dash");
+    else shootFireball(f);
+  }
+}
+
+// fire the fighter's signature ultimate (costs a full energy meter)
+function triggerUlt(f) {
+  if (f.energy < MAX_ENERGY || gameOver || f.stun > 0 || f.attack || f.blocking || !f.onGround) return;
+  f.energy = 0;
+  f.ultFlash = 18;
+  if (f.type === "dash") {
+    // P1 "Blade Storm": a long lunging super slash
+    f.specialCd = 0;
+    f.vx = f.facing * 12;
+    f.attack = { type: "ultslash", timer: 0, hasHit: false };
+  } else {
+    // P2 "Meteor": a huge slow fireball
+    f.castTimer = 28;
+    projectiles.push({
+      owner: f,
+      x: f.x + f.facing * 32,
+      y: f.y - 55,
+      vx: f.facing * 5.5,
+      r: 28,
+      dmg: 30,
+      life: 260,
+      ult: true,
+      stun: 48,
+    });
+  }
+}
+
+function physics(f) {
+  f.x += f.vx;
+  f.vy += GRAV;
+  f.y += f.vy;
+  if (f.y >= GROUND) { f.y = GROUND; f.vy = 0; f.onGround = true; }
+  // walls
+  f.x = Math.max(30, Math.min(W - 30, f.x));
+  if (f.flash > 0) f.flash--;
+  if (f.blockFlash > 0) f.blockFlash--;
+  if (f.castTimer > 0) f.castTimer--;
+  if (f.ultFlash > 0) f.ultFlash--;
+  if (f.stun > 0) { f.stun--; f.vx *= 0.86; }   // bleed off knockback slide while stunned
+  // lunging attacks (dash / ultimate) are a burst that quickly settles, not a constant glide
+  if (f.attack && (f.attack.type === "dash" || f.attack.type === "ultslash")) f.vx *= 0.85;
+  if (f.dead) { f.deathTimer++; f.vx *= 0.9; }  // collapse animation runs after KO
+  else if (f.energy < MAX_ENERGY) f.energy = Math.min(MAX_ENERGY, f.energy + 0.05); // slow passive charge
+  // walk cycle: advance while moving on ground, ease back to neutral otherwise
+  if (f.moving && f.onGround) {
+    f.walkPhase += 0.28;
+  } else {
+    f.walkPhase *= 0.8;
+    if (Math.abs(f.walkPhase % (Math.PI*2)) < 0.05) f.walkPhase = 0;
+  }
+}
+
+// hitbox of current attack (in world coords). returns {x,y,w,h} or null
+function attackHitbox(f) {
+  if (!f.attack) return null;
+  const a = ATK[f.attack.type];
+  const t = f.attack.timer;
+  if (t < a.active[0] || t > a.active[1]) return null;
+  const hbW = a.reach, hbH = 30;
+  const hx = f.facing === 1 ? f.x + 10 : f.x - 10 - hbW;
+  const hy = f.y - 60;
+  return { x: hx, y: hy, w: hbW, h: hbH, dmg: a.dmg, knock: a.knock, stun: a.stun };
+}
+
+function bodyBox(f) {
+  return { x: f.x - f.w/2, y: f.y - f.h, w: f.w, h: f.h };
+}
+
+function overlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+function damage(target, dmg, knockDir, knock, stun) {
+  if (gameOver) return false;
+  // a guard only works when the target is facing into the incoming hit
+  const blocked = target.blocking && target.onGround && target.facing === -knockDir;
+  if (blocked) {
+    dmg = Math.max(1, Math.round(dmg * 0.15));   // chip damage through the guard
+    knock *= 0.25;
+    target.blockFlash = 12;
+    target.vx = knockDir * knock;                // small push, stays grounded
+    target.stun = Math.max(target.stun, BLOCK_STUN);   // brief blockstun, then can punish
+    spawnSparks(target.x + (-knockDir) * 18, target.y - 50, "#bfefff", 12);
+  } else {
+    target.flash = 8;
+    target.vx = knockDir * knock;
+    target.vy = -4;
+    target.onGround = false;
+    target.stun = Math.max(target.stun, stun);   // hitstun: the punish/combo window
+    target.attack = null;                        // getting hit interrupts your move
+    target.castTimer = 0;
+  }
+  target.hp = Math.max(0, target.hp - dmg);
+  // taking hits builds the ultimate meter (more from clean hits than chip)
+  target.energy = Math.min(MAX_ENERGY, target.energy + dmg * (blocked ? 0.3 : 0.7));
+  if (target.hp <= 0 && !target.dead) {
+    target.dead = true;
+    target.deathTimer = 0;
+    target.deathDir = knockDir;          // topple away from the blow
+    target.vx = knockDir * 9;
+    target.vy = -10;                     // launched off the ground
+    target.onGround = false;
+    target.stun = 0; target.attack = null; target.blocking = false;
+    spawnSparks(target.x, target.y - 50, "#ffd24a", 30);
+    gameOver = true;
+    winner = target === p1 ? p2 : p1;
+  }
+  return blocked;
+}
+
+function updateAttacks(f, foe) {
+  if (!f.attack) return;
+  f.attack.timer++;
+  const hb = attackHitbox(f);
+  if (hb && !f.attack.hasHit) {
+    if (overlap(hb, bodyBox(foe))) {
+      f.attack.hasHit = true;
+      const blocked = damage(foe, hb.dmg, f.facing, hb.knock, hb.stun);
+      f.energy = Math.min(MAX_ENERGY, f.energy + hb.dmg * 0.8);   // landing hits charges your meter
+      if (!blocked) {
+        // sparks at the weapon's contact edge, chest height
+        const tint = f === p1 ? "#d8e6ff" : "#7fdcff";
+        spawnSparks(foe.x - f.facing * 14, foe.y - 55, tint, hb.dmg > 7 ? 22 : 14);
+      }
+    }
+  }
+  if (f.attack.timer > ATK[f.attack.type].dur) {
+    f.attack = null;
+  }
+}
+
+function updateProjectiles() {
+  for (const p of projectiles) {
+    p.x += p.vx;
+    p.life--;
+    const foe = p.owner === p1 ? p2 : p1;
+    if (overlap({x:p.x-p.r, y:p.y-p.r, w:p.r*2, h:p.r*2}, bodyBox(foe))) {
+      damage(foe, p.dmg, Math.sign(p.vx), p.ult ? 14 : 8, p.stun || FIREBALL_STUN);
+      if (p.owner) p.owner.energy = Math.min(MAX_ENERGY, p.owner.energy + p.dmg * 0.8);
+      spawnSparks(p.x, p.y, p.ult ? "#ff7a1e" : "#ffb24a", p.ult ? 40 : 24);
+      p.life = 0;
+    }
+    if (p.x < -20 || p.x > W + 20) p.life = 0;
+  }
+  projectiles = projectiles.filter(p => p.life > 0);
+}
+
+function tick(dt) {
+  handleMove(p1, C1);
+  handleMove(p2, C2);
+  physics(p1);
+  physics(p2);
+  updateAttacks(p1, p2);
+  updateAttacks(p2, p1);
+  updateProjectiles();
+  // simple body separation so they don't fully overlap
+  const dx = p2.x - p1.x;
+  if (Math.abs(dx) < 36) {
+    const push = (36 - Math.abs(dx)) / 2;
+    const s = dx >= 0 ? 1 : -1;
+    p1.x -= s * push; p2.x += s * push;
+  }
+  // cooldowns
+  p1.specialCd = Math.max(0, p1.specialCd - dt);
+  p2.specialCd = Math.max(0, p2.specialCd - dt);
+}
+
+// ---------- Draw ----------
+function drawStick(f) {
+  const cx = f.x;
+  const headY = f.y - 78;
+  const headR = 13;
+  ctx.save();
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.strokeStyle = f.flash > 0 ? "#ffffff" : f.color;
+  ctx.fillStyle = f.flash > 0 ? "#ffffff" : f.color;
+
+  // ---- animation pose ----
+  const fc = f.facing;
+  const neckY = headY + headR;
+  const hipY = f.y - 32;
+  const shX = cx, shY = neckY + 10;            // shoulder anchor
+  const swing = Math.sin(f.walkPhase);         // walk cycle phase
+
+  let lean = 0;                                 // hip lean for attacks
+  let bob = 0;                                  // whole-body vertical offset (idle breathing / hover)
+  let frontFoot = { x: cx + fc*14, y: f.y };
+  let backFoot  = { x: cx - fc*14, y: f.y };
+  let frontHand = { x: cx + fc*26, y: shY + 2 };
+  let backHand  = { x: cx - fc*16, y: shY + 8 };
+
+  // attacks take priority over the airborne pose so aerial punches/kicks animate.
+  // ground level the feet rest on; when airborne, tuck them up under the body.
+  const air = !f.onGround;
+  const groundY = air ? f.y - 14 : f.y;
+
+  if (f.dead) {
+    // limp ragdoll: arms and legs splay as the body topples (rotation applied below)
+    frontFoot = { x: cx + fc*18, y: f.y };
+    backFoot  = { x: cx - fc*20, y: f.y };
+    frontHand = { x: cx + fc*12, y: shY + 18 };
+    backHand  = { x: cx - fc*16, y: shY + 16 };
+    lean = 0;
+  } else if (f.stun > 0 && !f.blocking) {
+    // dazed: arms hang, body rocks back, knees buckle (blockstun keeps the guard pose below)
+    const wob = Math.sin(nowT / 60) * 5;
+    frontFoot = { x: cx + fc*8,  y: f.y };
+    backFoot  = { x: cx - fc*18, y: f.y };
+    frontHand = { x: cx - fc*2 + wob, y: shY + 17 };
+    backHand  = { x: cx - fc*12 - wob, y: shY + 15 };
+    lean = -fc * 6 + wob * 0.5;
+  } else if (f.attack && f.attack.type === "kick") {
+    const ext = attackExt(f.attack.timer, ATK.kick);
+    frontFoot = { x: cx + fc*(18 + ext*46), y: groundY - ext*26 };   // leg extends + rises
+    backFoot  = { x: cx - fc*14, y: groundY };
+    frontHand = { x: cx - fc*4,  y: shY + 12 };
+    backHand  = { x: cx - fc*24, y: shY + 2 };
+    lean = -fc * ext * 6;                                        // lean back into the kick
+  } else if (f.attack && (f.attack.type === "punch" || f.attack.type === "dash" || f.attack.type === "ultslash")) {
+    const t = f.attack.type, isDash = t === "dash", isUlt = t === "ultslash";
+    const ext = attackExt(f.attack.timer, ATK[t]);
+    const reach = isUlt ? 80 : isDash ? 66 : 58;
+    frontHand = { x: cx + fc*(14 + ext*reach), y: shY - 6 - ext*4 };  // big jab forward
+    backHand  = { x: cx - fc*(16 + ext*10), y: shY + 10 };       // back arm winds back
+    frontFoot = { x: cx + fc*(18 + ext*(isUlt ? 30 : isDash ? 22 : 8)), y: groundY };
+    backFoot  = { x: cx - fc*(16 + ext*6), y: groundY };
+    lean = fc * ext * (isUlt ? 16 : isDash ? 14 : 8);            // deep lean into the strike
+  } else if (f.castTimer > 0) {
+    const ext = Math.sin((1 - f.castTimer/18) * Math.PI);        // thrust out then settle
+    frontHand = { x: cx + fc*(14 + ext*34), y: shY - 2 };
+    backHand  = { x: cx - fc*18, y: shY + 4 };
+    frontFoot = { x: cx + fc*16, y: groundY };
+    backFoot  = { x: cx - fc*16, y: groundY };
+    lean = fc * ext * 5;
+  } else if (f.blocking) {
+    // guard stance: both hands up in front, feet braced, weight back
+    frontFoot = { x: cx + fc*14, y: f.y };
+    backFoot  = { x: cx - fc*16, y: f.y };
+    frontHand = { x: cx + fc*16, y: shY - 7 };
+    backHand  = { x: cx + fc*8,  y: shY + 1 };
+    lean = -fc * 4;
+  } else if (air) {
+    // jump / airborne (no attack): legs tucked, arms up for balance
+    frontFoot = { x: cx + fc*16, y: f.y - 10 };
+    backFoot  = { x: cx - fc*10, y: f.y - 16 };
+    frontHand = { x: cx + fc*20, y: shY - 8 };
+    backHand  = { x: cx - fc*22, y: shY - 2 };
+  } else if (f.moving) {
+    // walking: legs scissor, arms swing opposite
+    frontFoot = { x: cx + 14 + swing*16, y: f.y - Math.max(0, swing)*9 };
+    backFoot  = { x: cx - 14 - swing*16, y: f.y - Math.max(0, -swing)*9 };
+    frontHand = { x: cx + fc*20 - swing*14, y: shY + 4 };
+    backHand  = { x: cx - fc*16 + swing*14, y: shY + 6 };
+  } else if (f === p2) {
+    // P2 idle — mage levitation: the whole body hovers and sways mystically
+    bob = -3 + Math.sin(nowT / 520) * 4;
+    const sway = Math.sin(nowT / 700);
+    frontFoot = { x: cx + fc*10, y: f.y };
+    backFoot  = { x: cx - fc*12, y: f.y };
+    frontHand = { x: cx + fc*18 + sway*2, y: shY + 2 };
+    backHand  = { x: cx - fc*16 - sway*2, y: shY + 5 };
+    lean = sway * 2;
+  } else {
+    // P1 idle — swordsman ready-stance: breathing bob + subtle weight shift
+    const br = Math.sin(nowT / 360);
+    bob = br * 1.5;
+    frontFoot = { x: cx + fc*(13 + br*2), y: f.y };
+    backFoot  = { x: cx - fc*(13 - br*2), y: f.y };
+    frontHand = { x: cx + fc*22, y: shY + 4 + br*1.5 };
+    backHand  = { x: cx - fc*16, y: shY + 6 };
+    lean = br * 1.2;
+  }
+
+  const hipX = cx + lean;
+
+  // body-level transform: idle bob / hover, or the death topple (rotate around the feet)
+  ctx.save();
+  if (f.dead) {
+    const da = f.deathDir * Math.min(Math.PI / 2, f.deathTimer * 0.05);
+    ctx.translate(cx, f.y); ctx.rotate(da); ctx.translate(-cx, -f.y);
+  } else if (bob) {
+    ctx.translate(0, bob);
+  }
+
+  // head
+  ctx.beginPath();
+  ctx.arc(cx, headY, headR, 0, Math.PI*2);
+  ctx.stroke();
+
+  // X-eyes when KO'd
+  if (f.dead) {
+    ctx.save(); ctx.lineWidth = 2.2;
+    [-5, 5].forEach(off => {
+      const ex = cx + off, ey = headY - 1;
+      ctx.beginPath();
+      ctx.moveTo(ex-3, ey-3); ctx.lineTo(ex+3, ey+3);
+      ctx.moveTo(ex+3, ey-3); ctx.lineTo(ex-3, ey+3);
+      ctx.stroke();
+    });
+    ctx.restore();
+  }
+
+  // spine (neck -> hip, leans on attacks)
+  ctx.beginPath();
+  ctx.moveTo(cx, neckY);
+  ctx.lineTo(hipX, hipY);
+  ctx.stroke();
+
+  // legs (two-segment, knee bends slightly forward)
+  drawLimb(hipX, hipY, backFoot.x,  backFoot.y,  fc*3, 1);
+  drawLimb(hipX, hipY, frontFoot.x, frontFoot.y, fc*3, 1);
+
+  // arms (two-segment, elbow droops slightly)
+  drawLimb(shX, shY, backHand.x,  backHand.y,  0, 5);
+  drawLimb(shX, shY, frontHand.x, frontHand.y, 0, 5);
+
+  // weapon held in the front hand (sword for P1, staff for P2)
+  drawWeapon(f, frontHand, shX, shY, fc);
+
+  // ---- unique attributes ----
+  if (f === p1) {
+    // Golden crown (zig-zag band with jeweled points) sitting on the head
+    const cyTop = headY - headR + 2;        // base of the crown band
+    const bandH = 7;
+    const cw = headR + 3;                    // half-width of the crown
+    const gold = f.flash > 0 ? "#ffffff" : "#ffcf3a";
+    const goldDark = f.flash > 0 ? "#ffffff" : "#d99b1f";
+    // band
+    ctx.fillStyle = goldDark;
+    ctx.fillRect(cx - cw, cyTop, cw * 2, bandH);
+    // crown points (4 spikes)
+    ctx.fillStyle = gold;
+    ctx.beginPath();
+    ctx.moveTo(cx - cw,        cyTop);
+    ctx.lineTo(cx - cw*0.66,   cyTop - 12);
+    ctx.lineTo(cx - cw*0.33,   cyTop - 2);
+    ctx.lineTo(cx,             cyTop - 15);   // tallest center spike
+    ctx.lineTo(cx + cw*0.33,   cyTop - 2);
+    ctx.lineTo(cx + cw*0.66,   cyTop - 12);
+    ctx.lineTo(cx + cw,        cyTop);
+    ctx.closePath();
+    ctx.fill();
+    // jewels on the spike tips
+    ctx.fillStyle = f.flash > 0 ? "#ffffff" : "#ff4d4d";
+    [[-cw*0.66, -12], [0, -15], [cw*0.66, -12]].forEach(([dx, dy]) => {
+      ctx.beginPath();
+      ctx.arc(cx + dx, cyTop + dy + 2, 2.2, 0, Math.PI*2);
+      ctx.fill();
+    });
+    // red diagonal scar across the face
+    ctx.strokeStyle = "#ff3b3b";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - 7, headY - 7);
+    ctx.lineTo(cx + 7, headY + 7);
+    ctx.stroke();
+  } else {
+    // Flowing yellow scarf with bezier curves
+    const sx = cx, sy = neckY + 2;
+    ctx.strokeStyle = "#ffd633";
+    ctx.lineWidth = 6;
+    ctx.lineCap = "round";
+    // wrap around neck
+    ctx.beginPath();
+    ctx.moveTo(cx - headR + 2, neckY - 2);
+    ctx.quadraticCurveTo(cx, neckY + 8, cx + headR - 2, neckY - 2);
+    ctx.stroke();
+    // flowing tail (trailing behind, opposite of facing), wavy bezier
+    const dir = -f.facing;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.bezierCurveTo(
+      sx + dir * 22, sy + 6,
+      sx + dir * 34, sy + 34,
+      sx + dir * 20, sy + 50
+    );
+    ctx.stroke();
+    // second thinner scarf strand for "flow"
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy + 4);
+    ctx.bezierCurveTo(
+      sx + dir * 30, sy + 10,
+      sx + dir * 44, sy + 26,
+      sx + dir * 40, sy + 44
+    );
+    ctx.stroke();
+  }
+
+  // shield bubble while guarding (flares white when a hit is absorbed)
+  if (f.blocking) {
+    const bx = cx + fc*24, by = f.y - 45;
+    const flare = f.blockFlash > 0 ? 1 : 0;
+    const shimmer = 0.5 + 0.5 * Math.sin(performance.now()/110);
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";   // additive glow against the dark scene
+    const grd = ctx.createRadialGradient(bx, by, 4, bx, by, 38);
+    grd.addColorStop(0, `rgba(120,210,255,${0.45 + 0.4*flare + 0.1*shimmer})`);
+    grd.addColorStop(0.7, `rgba(80,160,255,${0.18 + 0.2*flare})`);
+    grd.addColorStop(1, "rgba(60,140,255,0)");
+    ctx.fillStyle = grd;
+    ctx.beginPath();
+    ctx.ellipse(bx, by, 17 + 3*flare, 44 + 4*flare, 0, 0, Math.PI*2);
+    ctx.fill();
+    // bright leading rim
+    ctx.strokeStyle = flare ? "#ffffff" : "#cdefff";
+    ctx.lineWidth = 3;
+    ctx.globalAlpha = 0.6 + 0.4*flare;
+    ctx.beginPath();
+    ctx.ellipse(bx, by, 15 + 3*flare, 40 + 4*flare, 0, -Math.PI/2.3, Math.PI/2.3);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // dazed stars orbiting the head while in hitstun
+  if (f.stun > 0 && !f.blocking) {
+    const t = nowT / 180;
+    for (let i = 0; i < 3; i++) {
+      const a = t + i * (Math.PI * 2 / 3);
+      const ox = cx + Math.cos(a) * 14;
+      const oy = headY - headR - 9 + Math.sin(a) * 4.5;
+      drawStar(ox, oy, 4, a * 2, "#ffe14d");
+    }
+  }
+  ctx.restore();   // end body-level transform (bob / death topple)
+  ctx.restore();
+}
+
+function drawProjectiles() {
+  for (const p of projectiles) {
+    // trailing fire streak behind the projectile
+    const tlen = p.ult ? 48 : 22;
+    const tg = ctx.createLinearGradient(p.x, p.y, p.x - Math.sign(p.vx)*tlen, p.y);
+    tg.addColorStop(0, p.ult ? "rgba(255,140,30,0.7)" : "rgba(255,150,40,0.5)");
+    tg.addColorStop(1, "rgba(255,80,0,0)");
+    ctx.fillStyle = tg;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - p.r*0.7);
+    ctx.lineTo(p.x - Math.sign(p.vx)*tlen, p.y);
+    ctx.lineTo(p.x, p.y + p.r*0.7);
+    ctx.closePath();
+    ctx.fill();
+    // glowing core
+    const g = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, p.r);
+    g.addColorStop(0, "#fff6c0");
+    g.addColorStop(0.5, p.ult ? "#ff7a1e" : "#ff9b2e");
+    g.addColorStop(1, "rgba(255,80,0,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI*2);
+    ctx.fill();
+    if (p.ult) {   // bright pulsing inner core for the meteor
+      ctx.fillStyle = "#fff7d8";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * (0.35 + 0.06*Math.sin(nowT/60)), 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawHealthBars() {
+  const barW = 360, barH = 22, pad = 24, y = 18;
+  // P1 left
+  drawBar(pad, y, barW, barH, p1.hp / p1.maxHp, "#e8513a", "P1", false, p1);
+  // P2 right
+  drawBar(W - pad - barW, y, barW, barH, p2.hp / p2.maxHp, "#4a86ff", "P2", true, p2);
+}
+
+function drawBar(x, y, w, h, frac, color, label, rightAlign, f) {
+  ctx.fillStyle = "#0c0f17";
+  ctx.fillRect(x-2, y-2, w+4, h+4);
+  ctx.fillStyle = "#2b2f3a";
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = color;
+  const fw = w * frac;
+  ctx.fillRect(rightAlign ? x + w - fw : x, y, fw, h);
+  ctx.strokeStyle = "#0c0f17";
+  ctx.strokeRect(x, y, w, h);
+
+  // ---- energy / ultimate meter (thin gold bar under the HP bar) ----
+  const ey = y + h + 5, eh = 7;
+  const eFrac = f.energy / MAX_ENERGY;
+  const full = f.energy >= MAX_ENERGY;
+  ctx.fillStyle = "#0c0f17"; ctx.fillRect(x-1, ey-1, w+2, eh+2);
+  ctx.fillStyle = "#241f10"; ctx.fillRect(x, ey, w, eh);
+  const ew = w * eFrac;
+  const eg = ctx.createLinearGradient(x, ey, x, ey + eh);
+  eg.addColorStop(0, full ? "#fff3c0" : "#ffe27a");
+  eg.addColorStop(1, full ? "#ff9b1e" : "#d98a0f");
+  ctx.fillStyle = eg;
+  ctx.fillRect(rightAlign ? x + w - ew : x, ey, ew, eh);
+  if (full) {
+    ctx.strokeStyle = `rgba(255,240,150,${0.4 + 0.5*Math.abs(Math.sin(nowT/120))})`;
+    ctx.lineWidth = 2; ctx.strokeRect(x, ey, w, eh);
+  }
+
+  // label + hp
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 13px system-ui";
+  ctx.textBaseline = "middle";
+  ctx.textAlign = rightAlign ? "right" : "left";
+  ctx.fillText(`${label}  ${Math.ceil(f.hp)} HP`, rightAlign ? x + w : x, ey + eh + 12);
+
+  // special cooldown indicator
+  const cdReady = f.specialCd <= 0;
+  const cy = ey + eh + 26;
+  ctx.font = "12px system-ui";
+  if (cdReady) {
+    ctx.fillStyle = "#62e08a";
+    ctx.fillText("SPECIAL READY", rightAlign ? x + w : x, cy);
+  } else {
+    ctx.fillStyle = "#7b8398";
+    ctx.fillText(`Special: ${(f.specialCd/1000).toFixed(1)}s`, rightAlign ? x + w : x, cy);
+  }
+  const cdW = 120;
+  const cx2 = rightAlign ? x + w - cdW : x;
+  ctx.fillStyle = "#1c2030";
+  ctx.fillRect(cx2, cy + 6, cdW, 5);
+  ctx.fillStyle = cdReady ? "#62e08a" : "#555c70";
+  ctx.fillRect(cx2, cy + 6, cdW * (cdReady ? 1 : 1 - f.specialCd / SPECIAL_CD), 5);
+
+  // ultimate status
+  const ultKey = f === p1 ? "Q" : "U";
+  const uy = cy + 22;
+  if (full) {
+    ctx.fillStyle = `rgba(255,225,90,${0.65 + 0.35*Math.abs(Math.sin(nowT/120))})`;
+    ctx.fillText(`★ ULTIMATE READY (${ultKey})`, rightAlign ? x + w : x, uy);
+  } else {
+    ctx.fillStyle = "#8a7d52";
+    ctx.fillText(`Ultimate: ${Math.floor(eFrac*100)}%`, rightAlign ? x + w : x, uy);
+  }
+}
+
+// ---------- Dynamic Nether-castle background ----------
+const embers = [];
+function newEmber() {
+  return {
+    x: Math.random() * W,
+    y: GROUND - Math.random() * 30,
+    vx: (Math.random() - 0.5) * 0.4,
+    vy: -(0.3 + Math.random() * 1.0),
+    r: 1 + Math.random() * 2.4,
+    life: 0,
+    maxLife: 110 + Math.random() * 140,
+  };
+}
+for (let i = 0; i < 70; i++) {
+  const e = newEmber();
+  e.life = Math.random() * e.maxLife;
+  e.y = Math.random() * GROUND;
+  embers.push(e);
+}
+function updateEmbers() {
+  for (const e of embers) {
+    e.x += e.vx; e.y += e.vy; e.vy -= 0.003; e.life++;
+    if (e.life > e.maxLife || e.y < -10) Object.assign(e, newEmber());
+  }
+}
+
+// a flickering teardrop flame, tip pointing up
+function flameShape(cx, baseY, w, h) {
+  ctx.beginPath();
+  ctx.moveTo(cx - w/2, baseY);
+  ctx.quadraticCurveTo(cx - w/2, baseY - h*0.6, cx, baseY - h);
+  ctx.quadraticCurveTo(cx + w/2, baseY - h*0.6, cx + w/2, baseY);
+  ctx.quadraticCurveTo(cx, baseY + h*0.15, cx - w/2, baseY);
+  ctx.closePath();
+  ctx.fill();
+}
+function torch(x, y, t, scale, phase) {
+  const f = Math.sin(t/90 + phase), g = Math.sin(t/55 + phase*1.7);
+  const h = (18 + 4*f) * scale, w = (9 + 2*g) * scale;
+  ctx.fillStyle = "rgba(255,110,18,0.9)";
+  flameShape(x, y, w, h);
+  ctx.fillStyle = "rgba(255,210,80,0.95)";
+  flameShape(x, y - h*0.12, w*0.55, h*0.66);
+}
+
+// blocky nether-brick tower with crenellations and a glowing window
+function tower(x, y, w, h, t, phase) {
+  ctx.fillStyle = "#1c0d11";
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = "#120709";
+  const n = Math.max(2, Math.floor(w / 16));
+  const bw = w / (n * 2 - 1);
+  for (let i = 0; i < n; i++) ctx.fillRect(x + i*2*bw, y - 9, bw, 9);
+  // glowing window
+  const fl = 0.6 + 0.4 * Math.sin(t/200 + phase);
+  ctx.fillStyle = `rgba(255,${130 + Math.floor(70*fl)},40,${0.65 + 0.3*fl})`;
+  ctx.fillRect(x + w/2 - 4, y + h*0.35, 8, 14);
+}
+
+function drawCastle(t) {
+  const b = GROUND;
+  // back keep
+  ctx.fillStyle = "#170a0d";
+  ctx.fillRect(W/2 - 150, b - 200, 300, 200);
+  // towers (back to front)
+  tower(W/2 - 215, b - 235, 64, 235, t, 0.0);
+  tower(W/2 + 151, b - 235, 64, 235, t, 1.1);
+  tower(W/2 - 150, b - 200, 56, 200, t, 2.0);
+  tower(W/2 + 94,  b - 200, 56, 200, t, 0.7);
+  // central spire
+  tower(W/2 - 34, b - 290, 68, 290, t, 1.6);
+  ctx.fillStyle = "#0e0507";
+  ctx.beginPath();                         // spire roof
+  ctx.moveTo(W/2 - 40, b - 290);
+  ctx.lineTo(W/2 + 40, b - 290);
+  ctx.lineTo(W/2, b - 340);
+  ctx.closePath(); ctx.fill();
+  // brazier torches along the battlements
+  torch(W/2,        b - 348, t, 1.2, 0.0);
+  torch(W/2 - 183,  b - 246, t, 1.0, 2.3);
+  torch(W/2 + 183,  b - 246, t, 1.0, 4.1);
+  torch(W/2 - 122,  b - 211, t, 0.9, 1.2);
+  torch(W/2 + 122,  b - 211, t, 0.9, 3.0);
+}
+
+function drawBackground(t) {
+  // nether sky
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, "#260808");
+  sky.addColorStop(0.45, "#591710");
+  sky.addColorStop(0.8, "#8a2a12");
+  sky.addColorStop(1, "#c2430f");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+
+  // pulsing hellfire glow behind the castle
+  const pulse = 0.5 + 0.5 * Math.sin(t/600);
+  const glow = ctx.createRadialGradient(W/2, GROUND, 40, W/2, GROUND, 460);
+  glow.addColorStop(0, `rgba(255,140,30,${0.32 + 0.16*pulse})`);
+  glow.addColorStop(1, "rgba(255,80,0,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+
+  drawCastle(t);
+
+  // rising embers
+  for (const e of embers) {
+    const k = 1 - e.life / e.maxLife;
+    ctx.globalAlpha = Math.max(0, k);
+    ctx.fillStyle = `rgb(255,${110 + Math.floor(130*k)},40)`;
+    ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawGround() {
+  // basalt floor with a shimmering lava seam at the horizon
+  const t = nowT;
+  const lavaH = 8 + 3 * Math.sin(t/180);
+  const lava = ctx.createLinearGradient(0, GROUND - 10, 0, GROUND + 6);
+  lava.addColorStop(0, "rgba(255,170,40,0)");
+  lava.addColorStop(0.5, "#ff8a1e");
+  lava.addColorStop(1, "#ffd24a");
+  ctx.fillStyle = lava;
+  ctx.fillRect(0, GROUND - lavaH, W, lavaH + 6);
+
+  const floor = ctx.createLinearGradient(0, GROUND, 0, H);
+  floor.addColorStop(0, "#1a1013");
+  floor.addColorStop(1, "#0c0608");
+  ctx.fillStyle = floor;
+  ctx.fillRect(0, GROUND + 4, W, H - GROUND);
+
+  // glowing lava cracks across the floor
+  ctx.strokeStyle = `rgba(255,120,30,${0.5 + 0.2*Math.sin(t/200)})`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let x = 40; x < W; x += 120) {
+    ctx.moveTo(x, GROUND + 14);
+    ctx.lineTo(x + 26, GROUND + 30);
+    ctx.lineTo(x + 8, H - 10);
+  }
+  ctx.stroke();
+}
+
+function drawKO() {
+  ctx.fillStyle = "rgba(0,0,0,.6)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#ff4d4d";
+  ctx.font = "bold 80px system-ui";
+  ctx.fillText("K.O.", W/2, H/2 - 50);
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 34px system-ui";
+  ctx.fillText(`${winner.name} (${winner === p1 ? "Red" : "Blue"}) Wins!`, W/2, H/2 + 20);
+  ctx.font = "16px system-ui";
+  ctx.fillStyle = "#aab2c6";
+  ctx.fillText("Press “Restart Match” to play again", W/2, H/2 + 60);
+}
+
+let nowT = 0;
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  drawBackground(nowT);
+  drawGround();
+  drawProjectiles();
+  drawStick(p1);
+  drawStick(p2);
+  drawSparks();
+  // ultimate activation screen-flash
+  const uf = Math.max(p1.ultFlash, p2.ultFlash);
+  if (uf > 0) { ctx.fillStyle = `rgba(255,245,210,${(uf / 18) * 0.5})`; ctx.fillRect(0, 0, W, H); }
+  drawHealthBars();
+  // hold the KO banner until the loser's collapse animation has played out
+  if (gameOver) {
+    const loser = winner === p1 ? p2 : p1;
+    if (!loser.dead || loser.deathTimer > 45) drawKO();
+  }
+}
+
+// ---------- Loop ----------
+function loop(now) {
+  nowT = now;
+  const dt = Math.min(50, now - last);
+  last = now;
+  updateEmbers();                 // ambient background animation, always runs
+  updateSparks();                 // hit-impact particles
+  if (!gameOver) tick(dt);
+  else {
+    // still tick cooldown display freeze; keep physics for knockback settle
+    physics(p1); physics(p2);
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ---------- Restart ----------
+function reset() {
+  const base = { vx:0, vy:0, hp:100, attack:null, specialCd:0, flash:0, onGround:true, trail:[], blocking:false, blockFlash:0, stun:0, energy:0, ultFlash:0, dead:false, deathTimer:0, deathDir:1 };
+  Object.assign(p1, base, { x:250, y:GROUND, facing:1, trail:[] });
+  Object.assign(p2, base, { x:650, y:GROUND, facing:-1, trail:[] });
+  projectiles = [];
+  sparks = [];
+  gameOver = false; winner = null;
+}
+document.getElementById("restartBtn").addEventListener("click", reset);
+
+// ---------- Fake Shop ----------
+let coins = 1000;
+const coinsEl = document.getElementById("coins");
+const shop = document.getElementById("shop");
+const grid = document.getElementById("grid");
+
+const shopNames = [
+  "Shadow Ninja","Iron Golem","Pixie Mage","Cyber Samurai","Lava Brawler",
+  "Frost Knight","Storm Caller","Venom Rogue","Solar Monk","Phantom Reaper"
+];
+
+function buildShop() {
+  grid.innerHTML = "";
+  shopNames.forEach((nm, i) => {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <div class="portrait"><span class="lockicon">🔒</span></div>
+      <div class="pname">${nm}</div>
+      <button data-i="${i}">Buy for 500 coins</button>
+    `;
+    const btn = card.querySelector("button");
+    btn.addEventListener("click", () => {
+      if (btn.dataset.bought) return;
+      if (coins < 500) { btn.textContent = "Not enough coins!"; return; }
+      coins -= 500;
+      coinsEl.textContent = coins;
+      btn.dataset.bought = "1";
+      btn.outerHTML = `<span class="unlocked-tag">✔ Unlocked!</span>`;
+      // NOTE: intentionally does NOT add to the playable roster.
+    });
+    grid.appendChild(card);
+  });
+}
+buildShop();
+
+document.getElementById("shopBtn").addEventListener("click", () => { shop.style.display = "flex"; });
+document.getElementById("closeShop").addEventListener("click", () => { shop.style.display = "none"; });
+
+})();
+</script>
+</body>
+</html>
